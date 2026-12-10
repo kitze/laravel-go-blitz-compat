@@ -249,12 +249,16 @@ func (p *PGSessionStore) Update(ctx context.Context, handle string, s SessionWri
 // rolling expiry behavior.
 type SessionConfig struct {
 	// SessionSecret signs anonymous HS256 JWT cookies. Must be >= 32 chars when IsProd is true.
+	// Outside production, SessionSecret must still be non-empty unless AllowDevSecret is true.
 	SessionSecret string
 	// IsProd enables production security defaults (min 32-char secret, Secure cookies).
 	IsProd bool
+	// AllowDevSecret explicitly opts in to falling back to DefaultDevSessionSecret when
+	// IsProd is false and SessionSecret is empty (default false — fails closed).
+	AllowDevSecret bool
 	// DisableCSRF disables anti-CSRF header validation on non-GET/HEAD/OPTIONS requests.
 	DisableCSRF bool
-	// DisableSecureCookies forces Secure=false even in production (e.g. local tunnel/CI).
+	// DisableSecureCookies forces Secure=false even in production (e.g. local HTTP dev/CI).
 	DisableSecureCookies bool
 	// CookiePrefix overrides DefaultCookiePrefix ("blitz").
 	CookiePrefix string
@@ -313,14 +317,17 @@ func (c SessionConfig) now() time.Time {
 	return time.Now().UTC()
 }
 
-// EffectiveSessionSecret enforces >= 32 characters in production and falls back
-// to DefaultDevSessionSecret outside production.
+// EffectiveSessionSecret enforces >= 32 characters in production, and outside
+// production requires SessionSecret to be set unless AllowDevSecret is explicitly true.
 func (c SessionConfig) EffectiveSessionSecret() (string, bool) {
 	if !c.IsProd {
-		if c.SessionSecret != "" {
+		if strings.TrimSpace(c.SessionSecret) != "" {
 			return c.SessionSecret, true
 		}
-		return DefaultDevSessionSecret, true
+		if c.AllowDevSecret {
+			return DefaultDevSessionSecret, true
+		}
+		return "", false
 	}
 	if len(c.SessionSecret) < 32 {
 		return "", false
@@ -357,14 +364,11 @@ type ResponseEffects struct {
 	sameSite http.SameSite
 }
 
-// NewResponseEffects creates a ResponseEffects buffer configured for r and cfg.
-func NewResponseEffects(r *http.Request, cfg SessionConfig) *ResponseEffects {
-	host := ""
-	if r != nil {
-		host = strings.Split(r.Host, ":")[0]
-	}
-	isLocal := host == "localhost" || host == "127.0.0.1"
-	secure := !cfg.DisableSecureCookies && cfg.IsProd && !isLocal
+// NewResponseEffects creates a ResponseEffects buffer configured for cfg.
+// Cookie Secure attributes are derived strictly from trusted SessionConfig flags
+// (IsProd && !DisableSecureCookies), never from untrusted request Host headers.
+func NewResponseEffects(_ *http.Request, cfg SessionConfig) *ResponseEffects {
+	secure := cfg.IsProd && !cfg.DisableSecureCookies
 	ss := http.SameSiteLaxMode
 	if cfg.IsProd {
 		if cfg.SameSiteProd != 0 {
@@ -851,7 +855,7 @@ func (s *SessionContext) refresh(ctx context.Context, publicDataChanged bool) er
 		payload.PublicData = s.kernel.PublicData
 		secret, ok := s.cfg.EffectiveSessionSecret()
 		if !ok {
-			return errors.New("blitzcompat: SESSION_SECRET_KEY must be set and at least 32 characters in production")
+			return errors.New("blitzcompat: SESSION_SECRET_KEY is not configured (require >= 32 chars in production, or set AllowDevSecret outside production)")
 		}
 		token, err := createAnonymousSessionTokenAt(payload, secret, now)
 		if err != nil {
@@ -894,7 +898,7 @@ func (s *SessionContext) refresh(ctx context.Context, publicDataChanged bool) er
 func createAnonymousSession(effects *ResponseEffects, cfg SessionConfig, names CookieNames) (sessionKernel, error) {
 	secret, ok := cfg.EffectiveSessionSecret()
 	if !ok {
-		return sessionKernel{}, errors.New("blitzcompat: SESSION_SECRET_KEY must be set and at least 32 characters in production")
+		return sessionKernel{}, errors.New("blitzcompat: SESSION_SECRET_KEY is not configured (require >= 32 chars in production, or set AllowDevSecret outside production)")
 	}
 	now := cfg.now()
 	csrf := CreateAntiCsrfToken()

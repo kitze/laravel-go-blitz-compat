@@ -205,6 +205,7 @@ func TestBlitzSessionLifecycleRollingRenewalAndCSRF(t *testing.T) {
 	store := NewMemorySessionStore()
 	mgr := NewManager(store, SessionConfig{
 		IsProd:               false,
+		AllowDevSecret:       true,
 		SessionExpiryMinutes: 100, // 100 minutes so quarter elapsed = 25m
 		Clock:                func() time.Time { return now },
 	})
@@ -326,7 +327,7 @@ func TestBlitzSessionLifecycleRollingRenewalAndCSRF(t *testing.T) {
 
 func TestHTTPMiddlewareAndLaravelPackageIntegration(t *testing.T) {
 	// 1. Standard net/http Middleware
-	mgr := NewManager(NewMemorySessionStore(), SessionConfig{IsProd: false})
+	mgr := NewManager(NewMemorySessionStore(), SessionConfig{IsProd: false, AllowDevSecret: true})
 	h := mgr.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sess := SessionFromContext(r.Context())
 		if sess == nil {
@@ -430,5 +431,62 @@ func TestHTTPMiddlewareAndLaravelPackageIntegration(t *testing.T) {
 	}
 	if !foundAnon {
 		t.Fatalf("expected %s Set-Cookie header, got %v", CookieAnonymous, setCookies)
+	}
+}
+
+func TestDevSecretOptInAndSecureCookieNotBypassedByHostHeader(t *testing.T) {
+	// H9: Empty SessionSecret with IsProd=false MUST fail closed unless AllowDevSecret=true.
+	noOptIn := SessionConfig{IsProd: false}
+	if sec, ok := noOptIn.EffectiveSessionSecret(); ok || sec != "" {
+		t.Fatalf("expected fail-closed empty secret without AllowDevSecret, got (%q, %v)", sec, ok)
+	}
+	mgrFail := NewManager(NewMemorySessionStore(), noOptIn)
+	if _, _, err := mgrFail.SessionForRequest(context.Background(), httptest.NewRequest(http.MethodGet, "http://localhost/", nil)); err == nil {
+		t.Fatal("expected SessionForRequest to fail when SessionSecret is empty and AllowDevSecret is false")
+	}
+
+	// Explicit AllowDevSecret=true outside prod returns DefaultDevSessionSecret.
+	optIn := SessionConfig{IsProd: false, AllowDevSecret: true}
+	if sec, ok := optIn.EffectiveSessionSecret(); !ok || sec != DefaultDevSessionSecret {
+		t.Fatalf("expected DefaultDevSessionSecret with AllowDevSecret=true, got (%q, %v)", sec, ok)
+	}
+
+	// In production, AllowDevSecret=true MUST NEVER bypass the >= 32-char secret requirement!
+	prodOptIn := SessionConfig{IsProd: true, AllowDevSecret: true}
+	if sec, ok := prodOptIn.EffectiveSessionSecret(); ok || sec != "" {
+		t.Fatalf("prod must reject empty secret even if AllowDevSecret=true, got (%q, %v)", sec, ok)
+	}
+	prodShort := SessionConfig{IsProd: true, SessionSecret: "too-short", AllowDevSecret: true}
+	if sec, ok := prodShort.EffectiveSessionSecret(); ok || sec != "" {
+		t.Fatalf("prod must reject <32-char secret, got (%q, %v)", sec, ok)
+	}
+
+	// L5: Untrusted r.Host == "localhost" or "127.0.0.1" MUST NOT disable Secure flag in prod!
+	prodCfg := SessionConfig{
+		IsProd:        true,
+		SessionSecret: "0123456789abcdef0123456789abcdef",
+	}
+	for _, spoofedHost := range []string{"localhost", "localhost:3000", "127.0.0.1", "127.0.0.1:8080"} {
+		req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+		req.Host = spoofedHost
+		eff := NewResponseEffects(req, prodCfg)
+		eff.SetCookie(CookieSession, "tok", time.Now().Add(time.Hour))
+		rec := httptest.NewRecorder()
+		eff.ApplyTo(rec)
+		cookies := rec.Result().Cookies()
+		if len(cookies) != 1 || !cookies[0].Secure {
+			t.Fatalf("Host=%q must NOT disable Secure cookie in prod; cookies=%+v", spoofedHost, cookies)
+		}
+	}
+
+	// Only explicit DisableSecureCookies=true config disables Secure in prod.
+	prodInsecureCfg := prodCfg
+	prodInsecureCfg.DisableSecureCookies = true
+	effInsecure := NewResponseEffects(httptest.NewRequest(http.MethodGet, "https://example.com/", nil), prodInsecureCfg)
+	effInsecure.SetCookie(CookieSession, "tok", time.Now().Add(time.Hour))
+	recInsecure := httptest.NewRecorder()
+	effInsecure.ApplyTo(recInsecure)
+	if cookies := recInsecure.Result().Cookies(); len(cookies) != 1 || cookies[0].Secure {
+		t.Fatalf("expected Secure=false when DisableSecureCookies=true, got %+v", cookies)
 	}
 }

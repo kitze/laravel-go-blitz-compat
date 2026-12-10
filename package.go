@@ -44,6 +44,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		Session: SessionConfig{
 			SessionSecret:         env.String("SESSION_SECRET_KEY", ""),
 			IsProd:                nodeEnv == "production",
+			AllowDevSecret:        env.Bool("BLITZ_ALLOW_DEV_SECRET", false),
 			DisableCSRF:           env.Bool("BLITZ_DISABLE_CSRF", false),
 			DisableSecureCookies:  env.Bool("BLITZ_DISABLE_SECURE_COOKIES", false),
 			CookiePrefix:          env.String("BLITZ_COOKIE_PREFIX", DefaultCookiePrefix),
