@@ -1,6 +1,7 @@
 package blitzcompat
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -98,7 +99,9 @@ func ParseAnonymousSessionToken(token, secret string) (*AnonymousPayload, error)
 		return nil, nil
 	}
 	var claims anonymousJWTClaims
-	if err := json.Unmarshal(claimsBytes, &claims); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(claimsBytes))
+	dec.UseNumber()
+	if err := dec.Decode(&claims); err != nil {
 		return nil, nil
 	}
 	if claims.Iss != JWTIssuer || claims.Aud != JWTAudience || claims.Sub != JWTAnonymousSubject {

@@ -73,7 +73,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		}
 		store = pgStore
 	default:
-		store = NewMemorySessionStore()
+		store = NewMemorySessionStoreWithClock(cfg.Session.now)
 	}
 
 	p.cfg = cfg

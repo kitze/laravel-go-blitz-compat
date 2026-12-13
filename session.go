@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -24,7 +25,13 @@ const (
 	DefaultDevSessionSecret = "default-dev-secret"
 )
 
-var validSessionTableRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+var (
+	validSessionTableRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+	// ErrSessionNotFound is returned by SessionStore.Update when the target
+	// session handle does not exist (or has already expired in memory).
+	ErrSessionNotFound = errors.New("blitzcompat: session not found")
+)
 
 // StoredSession represents a persisted Blitz session row.
 type StoredSession struct {
@@ -58,28 +65,160 @@ type SessionStore interface {
 	Update(ctx context.Context, handle string, s SessionWrite) error
 }
 
+type privateDataMerger interface {
+	MergePrivateData(ctx context.Context, handle string, patch map[string]any, expiresAt time.Time) error
+}
+
+type sessionTransitioner interface {
+	TransitionAnonymousSession(ctx context.Context, anonHandle string, createWrite SessionWrite, privatePatch map[string]any) error
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneStoredSession(s StoredSession) StoredSession {
+	s.UserID = clonePtr(s.UserID)
+	s.ExpiresAt = clonePtr(s.ExpiresAt)
+	s.HashedSessionToken = clonePtr(s.HashedSessionToken)
+	s.AntiCSRFToken = clonePtr(s.AntiCSRFToken)
+	s.PublicData = clonePtr(s.PublicData)
+	s.PrivateData = clonePtr(s.PrivateData)
+	return s
+}
+
+func cloneJSONValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		return cloneJSONMap(typed)
+	case []any:
+		if typed == nil {
+			return nil
+		}
+		out := make([]any, len(typed))
+		for i, elem := range typed {
+			out[i] = cloneJSONValue(elem)
+		}
+		return out
+	case []string:
+		if typed == nil {
+			return nil
+		}
+		out := make([]string, len(typed))
+		copy(out, typed)
+		return out
+	default:
+		return v
+	}
+}
+
+func cloneJSONMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = cloneJSONValue(v)
+	}
+	return out
+}
+
 // MemorySessionStore is a race-safe in-memory SessionStore for unit tests and local dev.
 type MemorySessionStore struct {
-	mu   sync.RWMutex
-	rows map[string]StoredSession
+	mu        sync.RWMutex
+	rows      map[string]StoredSession
+	clock     func() time.Time
+	lastSweep time.Time
 }
 
 // NewMemorySessionStore constructs an empty MemorySessionStore.
 func NewMemorySessionStore() *MemorySessionStore {
-	return &MemorySessionStore{rows: make(map[string]StoredSession)}
+	return NewMemorySessionStoreWithClock(nil)
+}
+
+// NewMemorySessionStoreWithClock constructs an empty MemorySessionStore using clock
+// for expiration checks and opportunistic cleanup (defaults to time.Now().UTC()).
+func NewMemorySessionStoreWithClock(clock func() time.Time) *MemorySessionStore {
+	return &MemorySessionStore{
+		rows:  make(map[string]StoredSession),
+		clock: clock,
+	}
+}
+
+func (m *MemorySessionStore) now() time.Time {
+	m.mu.RLock()
+	clk := m.clock
+	m.mu.RUnlock()
+	if clk != nil {
+		return clk().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (m *MemorySessionStore) nowLocked() time.Time {
+	if m.clock != nil {
+		return m.clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (m *MemorySessionStore) setDefaultClock(clock func() time.Time) {
+	if clock == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.clock == nil {
+		m.clock = clock
+	}
+	m.mu.Unlock()
+}
+
+func isRowExpired(row StoredSession, now time.Time) bool {
+	return row.ExpiresAt != nil && row.ExpiresAt.Before(now)
+}
+
+func (m *MemorySessionStore) pruneExpiredLocked(now time.Time) int {
+	removed := 0
+	for h, row := range m.rows {
+		if isRowExpired(row, now) {
+			delete(m.rows, h)
+			removed++
+		}
+	}
+	m.lastSweep = now
+	return removed
+}
+
+func (m *MemorySessionStore) maybeSweepLocked(now time.Time) {
+	if m.lastSweep.IsZero() || now.Sub(m.lastSweep) >= time.Minute || len(m.rows) >= 1024 {
+		m.pruneExpiredLocked(now)
+	}
+}
+
+// PruneExpired physically removes all expired sessions from memory and returns
+// the number of evicted rows.
+func (m *MemorySessionStore) PruneExpired() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pruneExpiredLocked(m.nowLocked())
 }
 
 func (m *MemorySessionStore) Create(_ context.Context, s SessionWrite) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybeSweepLocked(m.nowLocked())
 	m.rows[s.Handle] = StoredSession{
 		Handle:             s.Handle,
-		UserID:             s.UserID,
-		ExpiresAt:          s.ExpiresAt,
-		HashedSessionToken: s.HashedSessionToken,
-		AntiCSRFToken:      s.AntiCSRFToken,
-		PublicData:         s.PublicData,
-		PrivateData:        s.PrivateData,
+		UserID:             clonePtr(s.UserID),
+		ExpiresAt:          clonePtr(s.ExpiresAt),
+		HashedSessionToken: clonePtr(s.HashedSessionToken),
+		AntiCSRFToken:      clonePtr(s.AntiCSRFToken),
+		PublicData:         clonePtr(s.PublicData),
+		PrivateData:        clonePtr(s.PrivateData),
 	}
 	return nil
 }
@@ -93,22 +232,35 @@ func (m *MemorySessionStore) Delete(_ context.Context, handle string) error {
 
 func (m *MemorySessionStore) Find(_ context.Context, handle string) (*StoredSession, error) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	now := m.nowLocked()
 	row, ok := m.rows[handle]
+	m.mu.RUnlock()
 	if !ok {
 		return nil, nil
 	}
-	cp := row
+	if isRowExpired(row, now) {
+		m.mu.Lock()
+		if cur, exists := m.rows[handle]; exists && isRowExpired(cur, m.nowLocked()) {
+			delete(m.rows, handle)
+		}
+		m.mu.Unlock()
+		return nil, nil
+	}
+	cp := cloneStoredSession(row)
 	return &cp, nil
 }
 
 func (m *MemorySessionStore) FindForUser(_ context.Context, userID string) ([]StoredSession, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	now := m.nowLocked()
 	var out []StoredSession
 	for _, r := range m.rows {
+		if isRowExpired(r, now) {
+			continue
+		}
 		if r.UserID != nil && *r.UserID == userID {
-			out = append(out, r)
+			out = append(out, cloneStoredSession(r))
 		}
 	}
 	return out, nil
@@ -117,29 +269,129 @@ func (m *MemorySessionStore) FindForUser(_ context.Context, userID string) ([]St
 func (m *MemorySessionStore) Update(_ context.Context, handle string, s SessionWrite) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := m.nowLocked()
+	m.maybeSweepLocked(now)
 	row, ok := m.rows[handle]
-	if !ok {
-		return nil
+	if !ok || isRowExpired(row, now) {
+		if ok {
+			delete(m.rows, handle)
+		}
+		return ErrSessionNotFound
 	}
 	if s.HasUserID {
-		row.UserID = s.UserID
+		row.UserID = clonePtr(s.UserID)
 	}
 	if s.ExpiresAt != nil {
-		row.ExpiresAt = s.ExpiresAt
+		row.ExpiresAt = clonePtr(s.ExpiresAt)
 	}
 	if s.HashedSessionToken != nil {
-		row.HashedSessionToken = s.HashedSessionToken
+		row.HashedSessionToken = clonePtr(s.HashedSessionToken)
 	}
 	if s.AntiCSRFToken != nil {
-		row.AntiCSRFToken = s.AntiCSRFToken
+		row.AntiCSRFToken = clonePtr(s.AntiCSRFToken)
 	}
 	if s.PublicData != nil {
-		row.PublicData = s.PublicData
+		row.PublicData = clonePtr(s.PublicData)
 	}
 	if s.PrivateData != nil {
-		row.PrivateData = s.PrivateData
+		row.PrivateData = clonePtr(s.PrivateData)
 	}
 	m.rows[handle] = row
+	return nil
+}
+
+// MergePrivateData atomically reads, merges, and persists privateData under the store lock.
+func (m *MemorySessionStore) MergePrivateData(_ context.Context, handle string, patch map[string]any, expiresAt time.Time) error {
+	if _, err := marshalPrivateData(patch); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.nowLocked()
+	m.maybeSweepLocked(now)
+
+	row, ok := m.rows[handle]
+	if ok && isRowExpired(row, now) {
+		delete(m.rows, handle)
+		ok = false
+	}
+
+	var existing map[string]any
+	if ok {
+		var err error
+		existing, err = decodeJSONObject(row.PrivateData)
+		if err != nil {
+			return err
+		}
+	} else {
+		existing = map[string]any{}
+	}
+	for k, v := range patch {
+		existing[k] = v
+	}
+	privJSON, err := marshalPrivateData(existing)
+	if err != nil {
+		return err
+	}
+	if ok {
+		row.PrivateData = &privJSON
+		m.rows[handle] = row
+	} else {
+		exp := expiresAt
+		m.rows[handle] = StoredSession{
+			Handle:      handle,
+			ExpiresAt:   &exp,
+			PrivateData: &privJSON,
+		}
+	}
+	return nil
+}
+
+// TransitionAnonymousSession atomically migrates anonymous privateData into a new session
+// and deletes the anonymous row inside a single critical section.
+func (m *MemorySessionStore) TransitionAnonymousSession(_ context.Context, anonHandle string, createWrite SessionWrite, privatePatch map[string]any) error {
+	if _, err := marshalPrivateData(privatePatch); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.nowLocked()
+	m.maybeSweepLocked(now)
+
+	mergedPriv := map[string]any{}
+	anonFound := false
+	if anonHandle != "" {
+		if anon, ok := m.rows[anonHandle]; ok && !isRowExpired(anon, now) {
+			anonFound = true
+			existing, err := decodeJSONObject(anon.PrivateData)
+			if err != nil {
+				return err
+			}
+			for k, v := range existing {
+				mergedPriv[k] = v
+			}
+		}
+	}
+	for k, v := range privatePatch {
+		mergedPriv[k] = v
+	}
+	privJSON, err := marshalPrivateData(mergedPriv)
+	if err != nil {
+		return err
+	}
+
+	m.rows[createWrite.Handle] = StoredSession{
+		Handle:             createWrite.Handle,
+		UserID:             clonePtr(createWrite.UserID),
+		ExpiresAt:          clonePtr(createWrite.ExpiresAt),
+		HashedSessionToken: clonePtr(createWrite.HashedSessionToken),
+		AntiCSRFToken:      clonePtr(createWrite.AntiCSRFToken),
+		PublicData:         clonePtr(createWrite.PublicData),
+		PrivateData:        &privJSON,
+	}
+	if anonFound {
+		delete(m.rows, anonHandle)
+	}
 	return nil
 }
 
@@ -154,6 +406,9 @@ type PGSessionStore struct {
 // NewPGSessionStore creates a PGSessionStore targeting `"Session"` (or custom
 // tableName if provided).
 func NewPGSessionStore(pool *pgxpool.Pool, tableName ...string) (*PGSessionStore, error) {
+	if pool == nil {
+		return nil, errors.New("blitzcompat: PostgreSQL pool is required")
+	}
 	tbl := DefaultSessionTable
 	if len(tableName) > 0 && strings.TrimSpace(tableName[0]) != "" {
 		tbl = strings.TrimSpace(tableName[0])
@@ -238,11 +493,135 @@ func (p *PGSessionStore) Update(ctx context.Context, handle string, s SessionWri
 		    "hashedSessionToken" = COALESCE($3, "hashedSessionToken"),
 		    "antiCSRFToken" = COALESCE($4, "antiCSRFToken"),
 		    "publicData" = COALESCE($5, "publicData"),
-		    "privateData" = COALESCE($6, "privateData")
+		    "privateData" = COALESCE($6, "privateData"),
+		    "userId" = CASE WHEN $7 THEN $8 ELSE "userId" END
 		WHERE "handle" = $1
 	`, p.quoted)
-	_, err := p.pool.Exec(ctx, query, handle, s.ExpiresAt, s.HashedSessionToken, s.AntiCSRFToken, s.PublicData, s.PrivateData)
-	return err
+	tag, err := p.pool.Exec(ctx, query, handle, s.ExpiresAt, s.HashedSessionToken, s.AntiCSRFToken, s.PublicData, s.PrivateData, s.HasUserID, s.UserID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+// MergePrivateData atomically reads, merges, and persists privateData inside a PostgreSQL transaction.
+func (p *PGSessionStore) MergePrivateData(ctx context.Context, handle string, patch map[string]any, expiresAt time.Time) error {
+	patchJSON, err := marshalPrivateData(patch)
+	if err != nil {
+		return err
+	}
+	selectQuery := fmt.Sprintf(`SELECT "privateData" FROM %s WHERE "handle" = $1 FOR UPDATE`, p.quoted)
+	insertQuery := fmt.Sprintf(`
+		INSERT INTO %s ("createdAt", "updatedAt", "expiresAt", "handle", "privateData")
+		VALUES (NOW(), NOW(), $1, $2, $3)
+		ON CONFLICT ("handle") DO NOTHING
+	`, p.quoted)
+	updateQuery := fmt.Sprintf(`UPDATE %s SET "updatedAt" = NOW(), "privateData" = $2 WHERE "handle" = $1`, p.quoted)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		tx, err := p.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		var rawPriv *string
+		err = tx.QueryRow(ctx, selectQuery, handle).Scan(&rawPriv)
+		if errors.Is(err, pgx.ErrNoRows) {
+			tag, insErr := tx.Exec(ctx, insertQuery, expiresAt, handle, patchJSON)
+			if insErr != nil {
+				_ = tx.Rollback(ctx)
+				return insErr
+			}
+			if tag.RowsAffected() == 0 {
+				_ = tx.Rollback(ctx)
+				continue
+			}
+			return tx.Commit(ctx)
+		}
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		existing, err := decodeJSONObject(rawPriv)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		for k, v := range patch {
+			existing[k] = v
+		}
+		mergedJSON, err := marshalPrivateData(existing)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		if _, err := tx.Exec(ctx, updateQuery, handle, mergedJSON); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	return errors.New("blitzcompat: concurrent private data merge failed after retry")
+}
+
+// TransitionAnonymousSession atomically migrates anonymous privateData into a new session
+// and deletes the anonymous row inside a single PostgreSQL transaction.
+func (p *PGSessionStore) TransitionAnonymousSession(ctx context.Context, anonHandle string, createWrite SessionWrite, privatePatch map[string]any) error {
+	if _, err := marshalPrivateData(privatePatch); err != nil {
+		return err
+	}
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	mergedPriv := map[string]any{}
+	anonFound := false
+	if anonHandle != "" {
+		selectQuery := fmt.Sprintf(`SELECT "privateData" FROM %s WHERE "handle" = $1 FOR UPDATE`, p.quoted)
+		var rawPriv *string
+		err := tx.QueryRow(ctx, selectQuery, anonHandle).Scan(&rawPriv)
+		if err == nil {
+			anonFound = true
+			existing, decErr := decodeJSONObject(rawPriv)
+			if decErr != nil {
+				return decErr
+			}
+			for k, v := range existing {
+				mergedPriv[k] = v
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	for k, v := range privatePatch {
+		mergedPriv[k] = v
+	}
+	privJSON, err := marshalPrivateData(mergedPriv)
+	if err != nil {
+		return err
+	}
+
+	insertQuery := fmt.Sprintf(`
+		INSERT INTO %s ("createdAt", "updatedAt", "expiresAt", "handle", "hashedSessionToken", "antiCSRFToken", "publicData", "privateData", "userId")
+		VALUES (NOW(), NOW(), $1, $2, $3, $4, $5, $6, $7)
+	`, p.quoted)
+	if _, err := tx.Exec(ctx, insertQuery,
+		createWrite.ExpiresAt, createWrite.Handle, createWrite.HashedSessionToken,
+		createWrite.AntiCSRFToken, createWrite.PublicData, &privJSON, createWrite.UserID,
+	); err != nil {
+		return err
+	}
+	if anonFound {
+		deleteQuery := fmt.Sprintf(`DELETE FROM %s WHERE "handle" = $1`, p.quoted)
+		if _, err := tx.Exec(ctx, deleteQuery, anonHandle); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // SessionConfig configures Blitz cookie names, JWT signing, CSRF checks, and
@@ -411,13 +790,13 @@ func (e *ResponseEffects) SetHeader(name, value string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	v := value
-	e.headers[name] = &v
+	e.headers[http.CanonicalHeaderKey(name)] = &v
 }
 
 func (e *ResponseEffects) RemoveHeader(name string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.headers[name] = nil
+	e.headers[http.CanonicalHeaderKey(name)] = nil
 }
 
 // ApplyTo flushes all collected Set-Cookie and response headers onto w.
@@ -478,34 +857,44 @@ func (e *ResponseEffects) CookieValue(name string) string {
 func (e *ResponseEffects) HeaderValue(name string) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if v, ok := e.headers[name]; ok && v != nil {
+	if v, ok := e.headers[http.CanonicalHeaderKey(name)]; ok && v != nil {
 		return *v
 	}
 	return ""
 }
 
 // EffectsResponseWriter wraps http.ResponseWriter to apply ResponseEffects right
-// before status/body bytes are written.
+// before final status/body bytes are written or flushed.
 type EffectsResponseWriter struct {
 	http.ResponseWriter
 	Effects *ResponseEffects
 	wrote   bool
 }
 
-func (w *EffectsResponseWriter) WriteHeader(code int) {
+func (w *EffectsResponseWriter) applyEffects() {
 	if !w.wrote {
 		w.wrote = true
 		w.Effects.ApplyTo(w.ResponseWriter)
 	}
+}
+
+func (w *EffectsResponseWriter) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	w.applyEffects()
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *EffectsResponseWriter) Write(p []byte) (int, error) {
-	if !w.wrote {
-		w.wrote = true
-		w.Effects.ApplyTo(w.ResponseWriter)
-	}
+	w.applyEffects()
 	return w.ResponseWriter.Write(p)
+}
+
+func (w *EffectsResponseWriter) FlushError() error {
+	w.applyEffects()
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *EffectsResponseWriter) Unwrap() http.ResponseWriter {
@@ -551,11 +940,7 @@ func (s *SessionContext) PublicData() map[string]any {
 	if s == nil || s.kernel.PublicData == nil {
 		return map[string]any{"userId": nil}
 	}
-	out := make(map[string]any, len(s.kernel.PublicData))
-	for k, v := range s.kernel.PublicData {
-		out[k] = v
-	}
-	return out
+	return cloneJSONMap(s.kernel.PublicData)
 }
 
 func (s *SessionContext) AntiCSRFToken() string {
@@ -644,23 +1029,59 @@ func (s *SessionContext) Authorize(roles ...string) error {
 	return nil
 }
 
-func parseJSONObject(raw *string, fallback map[string]any) map[string]any {
+// decodeJSONObject parses a stored JSON object using json.Number to preserve large integers
+// and returns an error for malformed JSON, JSON null, non-object values, or trailing tokens.
+func decodeJSONObject(raw *string) (map[string]any, error) {
 	if raw == nil || strings.TrimSpace(*raw) == "" {
-		return fallback
+		return map[string]any{}, nil
 	}
-	var m map[string]any
-	if err := json.Unmarshal([]byte(*raw), &m); err != nil || m == nil {
-		return fallback
+	dec := json.NewDecoder(strings.NewReader(*raw))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil, fmt.Errorf("blitzcompat: decode stored data: %w", err)
 	}
-	return m
+	if obj == nil {
+		return nil, errors.New("blitzcompat: expected stored JSON object")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, errors.New("blitzcompat: unexpected trailing data in stored JSON object")
+	}
+	return obj, nil
 }
 
-func marshalPublicData(m map[string]any) string {
+func marshalPublicData(m map[string]any) (string, error) {
 	b, err := json.Marshal(m)
 	if err != nil {
-		return `{"userId":null}`
+		return "", fmt.Errorf("blitzcompat: marshal public data: %w", err)
 	}
-	return string(b)
+	return string(b), nil
+}
+
+func marshalPrivateData(m map[string]any) (string, error) {
+	if m == nil {
+		m = map[string]any{}
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", fmt.Errorf("blitzcompat: marshal private data: %w", err)
+	}
+	return string(b), nil
+}
+
+// normalizePublicData validates JSON serialization and returns an independent deep-cloned
+// map (preserving exact numbers as json.Number) paired with its canonical JSON encoding.
+func normalizePublicData(m map[string]any) (map[string]any, string, error) {
+	pubJSON, err := marshalPublicData(m)
+	if err != nil {
+		return nil, "", err
+	}
+	cloned, err := decodeJSONObject(&pubJSON)
+	if err != nil {
+		return nil, "", err
+	}
+	return cloned, pubJSON, nil
 }
 
 // Create transitions to an authenticated opaque session (Blitz `session.$create`).
@@ -679,30 +1100,21 @@ func (s *SessionContext) Create(ctx context.Context, publicData map[string]any, 
 		return errors.New("blitzcompat: session.Create requires userId")
 	}
 
-	mergedPriv := make(map[string]any)
-	if s.kernel.JWTPayload != nil && s.kernel.JWTPayload.IsAnonymous {
-		anon, err := s.store.Find(ctx, s.kernel.JWTPayload.Handle)
-		if err == nil && anon != nil {
-			for k, v := range parseJSONObject(anon.PrivateData, map[string]any{}) {
-				mergedPriv[k] = v
-			}
-			_ = s.store.Delete(ctx, s.kernel.JWTPayload.Handle)
-		}
+	ownedPub, pubJSON, err := normalizePublicData(mergedPub)
+	if err != nil {
+		return err
 	}
-	for k, v := range privateData {
-		mergedPriv[k] = v
+	if _, err := marshalPrivateData(privateData); err != nil {
+		return err
 	}
 
 	csrf := CreateAntiCsrfToken()
 	expiresAt := s.cfg.now().Add(time.Duration(s.cfg.expiryMinutes()) * time.Minute)
 	handle := GenerateEssentialSessionHandle()
-	pubJSON := marshalPublicData(mergedPub)
-	privBytes, _ := json.Marshal(mergedPriv)
-	privJSON := string(privBytes)
 	token := CreateSessionToken(handle, pubJSON)
 	hashedToken := Hash256(token)
 
-	if err := s.store.Create(ctx, SessionWrite{
+	write := SessionWrite{
 		Handle:             handle,
 		UserID:             &userID,
 		HasUserID:          true,
@@ -710,9 +1122,60 @@ func (s *SessionContext) Create(ctx context.Context, publicData map[string]any, 
 		HashedSessionToken: &hashedToken,
 		AntiCSRFToken:      &csrf,
 		PublicData:         &pubJSON,
-		PrivateData:        &privJSON,
-	}); err != nil {
-		return err
+	}
+
+	anonHandle := ""
+	if s.kernel.JWTPayload != nil && s.kernel.JWTPayload.IsAnonymous {
+		anonHandle = s.kernel.JWTPayload.Handle
+	}
+
+	if anonHandle != "" {
+		if tr, ok := s.store.(sessionTransitioner); ok {
+			if err := tr.TransitionAnonymousSession(ctx, anonHandle, write, privateData); err != nil {
+				return err
+			}
+		} else {
+			anon, err := s.store.Find(ctx, anonHandle)
+			if err != nil {
+				return fmt.Errorf("blitzcompat: find anonymous private data: %w", err)
+			}
+			mergedPriv := make(map[string]any)
+			if anon != nil {
+				existing, err := decodeJSONObject(anon.PrivateData)
+				if err != nil {
+					return err
+				}
+				for k, v := range existing {
+					mergedPriv[k] = v
+				}
+			}
+			for k, v := range privateData {
+				mergedPriv[k] = v
+			}
+			privJSON, err := marshalPrivateData(mergedPriv)
+			if err != nil {
+				return err
+			}
+			write.PrivateData = &privJSON
+			if err := s.store.Create(ctx, write); err != nil {
+				return err
+			}
+			if anon != nil {
+				if err := s.store.Delete(ctx, anonHandle); err != nil {
+					_ = s.store.Delete(ctx, handle)
+					return fmt.Errorf("blitzcompat: delete anonymous private data: %w", err)
+				}
+			}
+		}
+	} else {
+		privJSON, err := marshalPrivateData(privateData)
+		if err != nil {
+			return err
+		}
+		write.PrivateData = &privJSON
+		if err := s.store.Create(ctx, write); err != nil {
+			return err
+		}
 	}
 
 	s.effects.SetCookie(s.names.Session, token, expiresAt)
@@ -723,7 +1186,7 @@ func (s *SessionContext) Create(ctx context.Context, publicData map[string]any, 
 
 	s.kernel = sessionKernel{
 		Handle:         handle,
-		PublicData:     mergedPub,
+		PublicData:     ownedPub,
 		PublicDataJSON: pubJSON,
 		SessionToken:   token,
 		AntiCSRFToken:  csrf,
@@ -734,19 +1197,16 @@ func (s *SessionContext) Create(ctx context.Context, publicData map[string]any, 
 // Revoke deletes the current session and issues a fresh anonymous JWT session.
 func (s *SessionContext) Revoke(ctx context.Context) error {
 	if s.kernel.Handle != "" {
-		_ = s.store.Delete(ctx, s.kernel.Handle)
+		if err := s.store.Delete(ctx, s.kernel.Handle); err != nil {
+			return err
+		}
 	}
-	s.effects.ClearCookie(s.names.Session)
-	s.effects.ClearCookie(s.names.Anonymous)
-	s.effects.ClearCookie(s.names.CSRF)
-	s.effects.ClearCookie(s.names.PublicData)
-	s.effects.RemoveHeader(HeaderSessionCreated)
-	s.effects.SetHeader(HeaderSessionRevoked, "true")
-
-	kernel, err := createAnonymousSession(s.effects, s.cfg, s.names)
+	kernel, err := createAnonymousSession(s.effects, s.cfg, s.names, false)
 	if err != nil {
 		return err
 	}
+	s.effects.RemoveHeader(HeaderSessionCreated)
+	s.effects.SetHeader(HeaderSessionRevoked, "true")
 	s.kernel = kernel
 	return nil
 }
@@ -756,9 +1216,12 @@ func (s *SessionContext) RevokeAll(ctx context.Context) error {
 	uid := s.UserID()
 	if uid != "" {
 		sessions, err := s.store.FindForUser(ctx, uid)
-		if err == nil {
-			for _, sess := range sessions {
-				_ = s.store.Delete(ctx, sess.Handle)
+		if err != nil {
+			return err
+		}
+		for _, sess := range sessions {
+			if err := s.store.Delete(ctx, sess.Handle); err != nil {
+				return err
 			}
 		}
 	}
@@ -768,39 +1231,63 @@ func (s *SessionContext) RevokeAll(ctx context.Context) error {
 // SetPublicData merges keys into publicData, rotates the session token cookie,
 // and synchronizes `role` / `roles` changes across all active sessions for the user.
 func (s *SessionContext) SetPublicData(ctx context.Context, data map[string]any) error {
+	candidate := cloneJSONMap(s.kernel.PublicData)
+	if candidate == nil {
+		candidate = map[string]any{"userId": nil}
+	}
 	for k, v := range data {
 		if v == nil && k != "userId" {
-			delete(s.kernel.PublicData, k)
+			delete(candidate, k)
 		} else {
-			s.kernel.PublicData[k] = v
+			candidate[k] = v
 		}
 	}
-	s.kernel.PublicDataJSON = marshalPublicData(s.kernel.PublicData)
+	ownedPub, pubJSON, err := normalizePublicData(candidate)
+	if err != nil {
+		return err
+	}
+	if err := s.refreshWith(ctx, ownedPub, pubJSON, true); err != nil {
+		return err
+	}
+
 	if uid := s.UserID(); uid != "" {
 		syncKeys := map[string]any{}
 		if v, ok := data["role"]; ok && v != nil {
-			syncKeys["role"] = v
+			syncKeys["role"] = ownedPub["role"]
 		}
 		if v, ok := data["roles"]; ok && v != nil {
-			syncKeys["roles"] = v
+			syncKeys["roles"] = ownedPub["roles"]
 		}
 		if len(syncKeys) > 0 {
-			if sessions, err := s.store.FindForUser(ctx, uid); err == nil {
-				for _, sess := range sessions {
-					if sess.Handle == s.kernel.Handle {
-						continue
-					}
-					pd := parseJSONObject(sess.PublicData, map[string]any{"userId": uid})
-					for k, v := range syncKeys {
-						pd[k] = v
-					}
-					pj := marshalPublicData(pd)
-					_ = s.store.Update(ctx, sess.Handle, SessionWrite{PublicData: &pj})
+			sessions, err := s.store.FindForUser(ctx, uid)
+			if err != nil {
+				return err
+			}
+			for _, sess := range sessions {
+				if sess.Handle == s.kernel.Handle {
+					continue
+				}
+				pd, err := decodeJSONObject(sess.PublicData)
+				if err != nil {
+					return err
+				}
+				if _, hasUID := pd["userId"]; !hasUID {
+					pd["userId"] = uid
+				}
+				for k, v := range syncKeys {
+					pd[k] = v
+				}
+				pj, err := marshalPublicData(pd)
+				if err != nil {
+					return err
+				}
+				if err := s.store.Update(ctx, sess.Handle, SessionWrite{PublicData: &pj}); err != nil && !errors.Is(err, ErrSessionNotFound) {
+					return err
 				}
 			}
 		}
 	}
-	return s.refresh(ctx, true)
+	return nil
 }
 
 // GetPrivateData reads server-only privateData for the current session handle.
@@ -809,33 +1296,52 @@ func (s *SessionContext) GetPrivateData(ctx context.Context) (map[string]any, er
 		return map[string]any{}, nil
 	}
 	row, err := s.store.Find(ctx, s.kernel.Handle)
-	if err != nil || row == nil {
-		return map[string]any{}, err
+	if err != nil {
+		return nil, err
 	}
-	return parseJSONObject(row.PrivateData, map[string]any{}), nil
+	if row == nil {
+		return map[string]any{}, nil
+	}
+	return decodeJSONObject(row.PrivateData)
 }
 
 // SetPrivateData merges keys into server-only privateData for the current session handle.
 func (s *SessionContext) SetPrivateData(ctx context.Context, data map[string]any) error {
-	existing, err := s.GetPrivateData(ctx)
+	if _, err := marshalPrivateData(data); err != nil {
+		return err
+	}
+	expiresAt := s.cfg.now().AddDate(s.cfg.anonYears(), 0, 0)
+	if merger, ok := s.store.(privateDataMerger); ok {
+		return merger.MergePrivateData(ctx, s.kernel.Handle, data, expiresAt)
+	}
+
+	row, err := s.store.Find(ctx, s.kernel.Handle)
+	if err != nil {
+		return fmt.Errorf("blitzcompat: find private data: %w", err)
+	}
+	if row == nil {
+		privJSON, err := marshalPrivateData(data)
+		if err != nil {
+			return err
+		}
+		return s.store.Create(ctx, SessionWrite{
+			Handle:      s.kernel.Handle,
+			ExpiresAt:   &expiresAt,
+			PrivateData: &privJSON,
+		})
+	}
+	existing, err := decodeJSONObject(row.PrivateData)
 	if err != nil {
 		return err
 	}
 	for k, v := range data {
 		existing[k] = v
 	}
-	b, _ := json.Marshal(existing)
-	privJSON := string(b)
-	row, err := s.store.Find(ctx, s.kernel.Handle)
-	if err == nil && row != nil {
-		return s.store.Update(ctx, s.kernel.Handle, SessionWrite{PrivateData: &privJSON})
+	privJSON, err := marshalPrivateData(existing)
+	if err != nil {
+		return err
 	}
-	expiresAt := s.cfg.now().AddDate(s.cfg.anonYears(), 0, 0)
-	return s.store.Create(ctx, SessionWrite{
-		Handle:      s.kernel.Handle,
-		ExpiresAt:   &expiresAt,
-		PrivateData: &privJSON,
-	})
+	return s.store.Update(ctx, s.kernel.Handle, SessionWrite{PrivateData: &privJSON})
 }
 
 func (s *SessionContext) setPublicDataCookie(pubJSON string, expires time.Time) {
@@ -849,10 +1355,14 @@ func (s *SessionContext) markCreated() {
 }
 
 func (s *SessionContext) refresh(ctx context.Context, publicDataChanged bool) error {
+	return s.refreshWith(ctx, s.kernel.PublicData, s.kernel.PublicDataJSON, publicDataChanged)
+}
+
+func (s *SessionContext) refreshWith(ctx context.Context, nextPub map[string]any, nextPubJSON string, publicDataChanged bool) error {
 	now := s.cfg.now()
 	if s.kernel.JWTPayload != nil && s.kernel.JWTPayload.IsAnonymous {
 		payload := *s.kernel.JWTPayload
-		payload.PublicData = s.kernel.PublicData
+		payload.PublicData = nextPub
 		secret, ok := s.cfg.EffectiveSessionSecret()
 		if !ok {
 			return errors.New("blitzcompat: SESSION_SECRET_KEY is not configured (require >= 32 chars in production, or set AllowDevSecret outside production)")
@@ -863,8 +1373,10 @@ func (s *SessionContext) refresh(ctx context.Context, publicDataChanged bool) er
 		}
 		expiresAt := now.AddDate(s.cfg.anonYears(), 0, 0)
 		s.effects.SetCookie(s.names.Anonymous, token, expiresAt)
-		s.setPublicDataCookie(s.kernel.PublicDataJSON, expiresAt)
+		s.setPublicDataCookie(nextPubJSON, expiresAt)
 		s.effects.SetCookie(s.names.CSRF, s.kernel.AntiCSRFToken, expiresAt)
+		s.kernel.PublicData = nextPub
+		s.kernel.PublicDataJSON = nextPubJSON
 		s.kernel.AnonymousSessionToken = token
 		s.kernel.JWTPayload = &payload
 		return nil
@@ -875,27 +1387,30 @@ func (s *SessionContext) refresh(ctx context.Context, publicDataChanged bool) er
 	expiresAt := now.Add(time.Duration(s.cfg.expiryMinutes()) * time.Minute)
 	token := s.kernel.SessionToken
 	if publicDataChanged {
-		token = CreateSessionToken(s.kernel.Handle, s.kernel.PublicDataJSON)
+		token = CreateSessionToken(s.kernel.Handle, nextPubJSON)
 	}
-	s.effects.SetCookie(s.names.Session, token, expiresAt)
-	s.setPublicDataCookie(s.kernel.PublicDataJSON, expiresAt)
-	s.effects.SetCookie(s.names.CSRF, s.kernel.AntiCSRFToken, expiresAt)
 
 	write := SessionWrite{ExpiresAt: &expiresAt}
 	if publicDataChanged {
 		hashed := Hash256(token)
-		pubJSON := s.kernel.PublicDataJSON
+		pubJSON := nextPubJSON
 		write.HashedSessionToken = &hashed
 		write.PublicData = &pubJSON
 	}
 	if err := s.store.Update(ctx, s.kernel.Handle, write); err != nil {
 		return err
 	}
+
+	s.effects.SetCookie(s.names.Session, token, expiresAt)
+	s.setPublicDataCookie(nextPubJSON, expiresAt)
+	s.effects.SetCookie(s.names.CSRF, s.kernel.AntiCSRFToken, expiresAt)
+	s.kernel.PublicData = nextPub
+	s.kernel.PublicDataJSON = nextPubJSON
 	s.kernel.SessionToken = token
 	return nil
 }
 
-func createAnonymousSession(effects *ResponseEffects, cfg SessionConfig, names CookieNames) (sessionKernel, error) {
+func createAnonymousSession(effects *ResponseEffects, cfg SessionConfig, names CookieNames, markCreated bool) (sessionKernel, error) {
 	secret, ok := cfg.EffectiveSessionSecret()
 	if !ok {
 		return sessionKernel{}, errors.New("blitzcompat: SESSION_SECRET_KEY is not configured (require >= 32 chars in production, or set AllowDevSecret outside production)")
@@ -921,8 +1436,10 @@ func createAnonymousSession(effects *ResponseEffects, cfg SessionConfig, names C
 	effects.SetHeader(HeaderPublicDataToken, "updated")
 	effects.SetCookie(names.PublicData, CreatePublicDataToken(pubJSON), expiresAt)
 	effects.ClearCookie(names.Session)
-	effects.RemoveHeader(HeaderSessionRevoked)
-	effects.SetHeader(HeaderSessionCreated, "true")
+	if markCreated {
+		effects.RemoveHeader(HeaderSessionRevoked)
+		effects.SetHeader(HeaderSessionCreated, "true")
+	}
 	return sessionKernel{
 		Handle:                handle,
 		PublicData:            pub,
@@ -959,7 +1476,9 @@ type Manager struct {
 // NewManager creates a Blitz session Manager. If store is nil, an in-memory store is used.
 func NewManager(store SessionStore, cfg SessionConfig) *Manager {
 	if store == nil {
-		store = NewMemorySessionStore()
+		store = NewMemorySessionStoreWithClock(cfg.now)
+	} else if mem, ok := store.(*MemorySessionStore); ok && cfg.Clock != nil {
+		mem.setDefaultClock(cfg.Clock)
 	}
 	return &Manager{
 		store: store,
@@ -1022,9 +1541,15 @@ func (m *Manager) SessionForRequest(ctx context.Context, r *http.Request) (*Sess
 							return nil, effects, ErrCSRFTokenMismatch
 						}
 					}
-					pub := parseJSONObject(persisted.PublicData, map[string]any{"userId": nil})
+					pub, err := decodeJSONObject(persisted.PublicData)
+					if err != nil {
+						return nil, effects, err
+					}
+					if _, hasUID := pub["userId"]; !hasUID {
+						pub["userId"] = nil
+					}
 					pubJSON := `{"userId":null}`
-					if persisted.PublicData != nil {
+					if persisted.PublicData != nil && strings.TrimSpace(*persisted.PublicData) != "" {
 						pubJSON = *persisted.PublicData
 					}
 					storedCSRF := ""
@@ -1052,11 +1577,13 @@ func (m *Manager) SessionForRequest(ctx context.Context, r *http.Request) (*Sess
 							pdStr = *persisted.PublicData
 						}
 						publicDataChanged := Hash256(pdStr) != parsed.HashedPublicData
-						expiryMins := float64(m.cfg.expiryMinutes())
+						lifetime := time.Duration(m.cfg.expiryMinutes()) * time.Minute
 						quarterElapsed := persisted.ExpiresAt != nil &&
-							persisted.ExpiresAt.Sub(now).Minutes() < 0.75*expiryMins
+							persisted.ExpiresAt.Sub(now) <= lifetime*3/4
 						if publicDataChanged || quarterElapsed {
-							_ = sc.refresh(ctx, publicDataChanged)
+							if err := sc.refresh(ctx, publicDataChanged); err != nil {
+								return nil, effects, err
+							}
 						}
 					}
 					return sc, effects, nil
@@ -1074,6 +1601,11 @@ func (m *Manager) SessionForRequest(ctx context.Context, r *http.Request) (*Sess
 					effects.SetHeader(HeaderCSRFError, "true")
 					return nil, effects, ErrCSRFTokenMismatch
 				}
+				ownedPub, pubJSON, err := normalizePublicData(payload.PublicData)
+				if err != nil {
+					return nil, effects, err
+				}
+				payload.PublicData = ownedPub
 				return &SessionContext{
 					store:   m.store,
 					effects: effects,
@@ -1082,8 +1614,8 @@ func (m *Manager) SessionForRequest(ctx context.Context, r *http.Request) (*Sess
 					req:     r,
 					kernel: sessionKernel{
 						Handle:                payload.Handle,
-						PublicData:            payload.PublicData,
-						PublicDataJSON:        marshalPublicData(payload.PublicData),
+						PublicData:            ownedPub,
+						PublicDataJSON:        pubJSON,
 						AnonymousSessionToken: anonCookie,
 						AntiCSRFToken:         payload.AntiCSRFToken,
 						JWTPayload:            payload,
@@ -1094,7 +1626,7 @@ func (m *Manager) SessionForRequest(ctx context.Context, r *http.Request) (*Sess
 	}
 
 	// 3. No valid session -> issue fresh anonymous JWT session.
-	kernel, err := createAnonymousSession(effects, m.cfg, m.names)
+	kernel, err := createAnonymousSession(effects, m.cfg, m.names, true)
 	if err != nil {
 		return nil, effects, err
 	}

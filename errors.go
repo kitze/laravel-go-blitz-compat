@@ -28,7 +28,7 @@ var (
 // ErrorName returns the Blitz domain error name if err wraps a *DomainError.
 func ErrorName(err error) string {
 	var de *DomainError
-	if errors.As(err, &de) {
+	if errors.As(err, &de) && de != nil {
 		return de.Name
 	}
 	return ""

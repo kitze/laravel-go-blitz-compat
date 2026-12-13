@@ -135,15 +135,25 @@ func VerifyAndRehash(ctx context.Context, storedHash, password string, onRehash 
 }
 
 // VerifyAndRehashWith works like VerifyAndRehash with a custom target hasher
-// (for example, migrating legacy Blitz hashes directly into a new auth system's
-// hash format). If forceRehash is desired for all Blitz hashes, pass a custom
-// target hasher or call VerifyPassword directly.
+// when storedHash needs upgrading (PasswordValidNeedsRehash). To unconditionally
+// migrate already-current Blitz hashes into a new target format, use VerifyAndMigrate.
 func VerifyAndRehashWith(ctx context.Context, storedHash, password string, hasher HasherFunc, onRehash RehashCallback) (rehashed bool, err error) {
+	return verifyAndRehash(ctx, storedHash, password, hasher, onRehash, false)
+}
+
+// VerifyAndMigrate verifies storedHash against password and unconditionally
+// rehashes using hasher (defaulting to HashPassword if nil) and invokes onRehash,
+// even when storedHash already satisfies current Blitz Argon2id parameters.
+func VerifyAndMigrate(ctx context.Context, storedHash, password string, hasher HasherFunc, onRehash RehashCallback) (rehashed bool, err error) {
+	return verifyAndRehash(ctx, storedHash, password, hasher, onRehash, true)
+}
+
+func verifyAndRehash(ctx context.Context, storedHash, password string, hasher HasherFunc, onRehash RehashCallback, force bool) (rehashed bool, err error) {
 	check, err := VerifyPassword(storedHash, password)
 	if err != nil {
 		return false, err
 	}
-	if check != PasswordValidNeedsRehash || onRehash == nil {
+	if onRehash == nil || (!force && check != PasswordValidNeedsRehash) {
 		return false, nil
 	}
 	if hasher == nil {
